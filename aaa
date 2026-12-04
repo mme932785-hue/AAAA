@@ -1,4 +1,4 @@
--- Standalone BlockSpin core; adapter wiring required. No auto-start, no HTTP loader.
+-- Standalone BlockSpin autofisher. Automatic live setup/start. No downloaded dependencies.
 
 local Core = (function()
 -- BlockSpin standalone automation core. No PRISM/external memory dependency.
@@ -214,7 +214,7 @@ function Core:_plan(s)
     local rental=self:_rental(s);if rental then return rental end
     local farm=self:_farmJob(s)
     if farm then return farm end
-    if not s.rodEquipped then
+    if not s.rodEquipped or s.rodStateReady==false then
         return {action="equipRod",point=self.c.points.fishing,payload={item=rodItem(s,self.c)},timeout=8,verify=function(after) return after.rodEquipped==true end}
     end
     if s.loadedBait<1 then
@@ -228,6 +228,7 @@ function Core:_plan(s)
 end
 function Core:_atPoint(s,point)
     return s.playerPosition and point and point.position and length(s.playerPosition,point.position)<=point.radius
+        and (not point.requireUnderground or s.playerUnderground==true)
         and (not point.unseated or s.seated==false)
 end
 function Core:_beginAction(s)
@@ -245,7 +246,7 @@ function Core:_beginAction(s)
         for guid,entry in pairs(s.byGuid or {}) do
             if entry.kind=="fish" and entry.item.location=="hand" then self.castInventoryBefore[guid]=entry.item.amount or 1 end
         end
-        if not s.rodEquipped or s.loadedBait<1 then self.job=nil;self:_set("PLAN","Rechecking rod/bait after vehicle travel");return end
+        if not s.rodEquipped or s.rodStateReady==false or s.loadedBait<1 then self.job=nil;self:_set("PLAN","Rechecking rod/bait after vehicle travel");return end
         assert(s.fishing.phase=="idle","Unexpected active cast before new cast")
         assert(s.castWaterValid==true and finite(s.rodMaxDistance) and s.rodMaxDistance>0,"Water target / actual rod range not verified")
         assert(length(s.playerPosition,j.payload.waterPosition)<=s.rodMaxDistance,"Water target outside actual 3D rod range")
@@ -531,6 +532,13 @@ function Driver:_attach(car)
     local cf,size=car:GetBoundingBox()
     local charBox,charSize=char:GetBoundingBox()
     self.topOffset=math.max(1,cf.Position.Y+size.Y/2-chassis.Position.Y,charBox.Position.Y+charSize.Y/2-chassis.Position.Y)
+    self.bottomOffset=math.max(0,chassis.Position.Y-(cf.Position.Y-size.Y/2))
+    if self.c.launchClearance and chassis.Position.Y>self:_ceiling(chassis.Position,self.topOffset) then
+        assert(self.c.launchClearance>=5 and self.c.launchClearance<=8,"Launch clearance must be 5 to 8 studs")
+        assert((self.launchCount or 0)<(self.c.maxLaunchLifts or 3),"Above-ground launch allowance exhausted")
+        self.launchY=self:_surface(chassis.Position)+self.bottomOffset+self.c.launchClearance
+        self.launchCount=(self.launchCount or 0)+1
+    end
     for _,obj in ipairs(char:GetDescendants()) do if obj:IsA("BasePart") then saveSet(self.characterChanges,obj,"CanCollide",false) end end
     for _,obj in ipairs(car:GetDescendants()) do
         if obj:IsA("BasePart") then saveSet(self.carChanges,obj,"CanCollide",false)
@@ -561,13 +569,14 @@ function Driver:computeDock(point)
     local char,_,root=self:_character()
     local box,size=char:GetBoundingBox()
     local avatarTop=math.max(1,box.Position.Y+size.Y/2-root.Position.Y)
-    local floor=self:_surface(point.position)
+    local sample=point.samplePosition or point.position
+    local floor=self:_surface(sample)
     local rootY=math.min(point.position.Y,floor-(self.c.clearance or 1)-avatarTop)
-    local playerPosition=Vector3.new(point.position.X,rootY,point.position.Z)
+    local playerPosition=Vector3.new(sample.X,rootY,sample.Z)
     assert((playerPosition-point.position).Magnitude<=point.radius,"No underground player dock fits this interaction's 3D radius; surfacing is not allowed")
     local seatOffsetY=root.Position.Y-self.chassis.Position.Y
     local carY=math.min(rootY-seatOffsetY,floor-(self.c.clearance or 1)-self.topOffset)
-    point.dockCFrame=CFrame.new(point.position.X,carY,point.position.Z)*self.chassis.CFrame.Rotation
+    point.dockCFrame=CFrame.new(sample.X,carY,sample.Z)*self.chassis.CFrame.Rotation
     point.playerCFrame=CFrame.new(playerPosition)*root.CFrame.Rotation
 end
 function Driver:travel(car,point)
@@ -575,6 +584,8 @@ function Driver:travel(car,point)
     assert(point and (point.autoDock==true or typeof(point.dockCFrame)=="CFrame" and validPosition(point.dockCFrame.Position)),"Set a measured underground chassis dockCFrame or enable measured autoDock")
     assert(finite(self.c.speed) and self.c.speed>0 and self.c.speed<=300,"speed must be 0..300 STUDS/SECOND, not guessed MPH")
     assert(finite(self.c.depth) and self.c.depth>0,"depth must be positive")
+    local beforeChar,beforeHum=self:_character()
+    if beforeHum.UnequipTools then beforeHum:UnequipTools() end
     self:_attach(car)
     local char,hum=self:_character()
     if point.autoDock then self:computeDock(point) end
@@ -583,15 +594,45 @@ function Driver:travel(car,point)
     self:releaseAvatar()
     local target=point.dockCFrame.Position
     assert(target.Y<=self:_ceiling(target,self.topOffset),"Dock would put part of the car above ground; surface travel is disabled")
-    self.goal=point;self.arrived=false;self.mode="TRAVEL"
+    self.goal=point;self.arrived=false;self.mode=self.launchY and "LAUNCH" or "TRAVEL"
     self.stallTime=0;self.lastProgress=self.chassis.Position;self.character=char
 end
 function Driver:enterCar(car,ctx)
     ctx.check()
     local _,hum,root=self:_character()
     local seat=car:FindFirstChild("DriverSeat",true)
-    assert(seat and (root.Position-seat.Position).Magnitude<=(self.c.seatRadius or 18),"Spawn/park vehicle within seating distance; no above-ground character teleport")
-    ctx.check();seat:Sit(hum) -- core waits for verified seatedInCar snapshot; this isn't assumed accepted
+    assert(seat and (seat:IsA("Seat") or seat:IsA("VehicleSeat")),"No actual driver seat")
+    if hum.SeatPart==seat then return true end
+    assert(seat.Occupant==nil,"Driver seat already occupied")
+    if hum.UnequipTools then ctx.check();hum:UnequipTools() end
+    local prompt=car:FindFirstChild("DrivePrompt",true)
+    if prompt and prompt:IsA("ProximityPrompt") then
+        local parent=prompt.Parent
+        local location=parent and parent:IsA("Attachment") and parent.WorldPosition or parent and parent:IsA("BasePart") and parent.Position or seat.Position
+        local wait=self.s.Wait or task.wait
+        local radius=prompt.MaxActivationDistance
+        assert(type(radius)=="number" and radius>0,"Invalid drive prompt range")
+        if (root.Position-location).Magnitude>radius then
+            assert((root.Position-location).Magnitude<=(self.c.seatRadius or 18),"Spawned car too far for bounded normal approach")
+            ctx.check();hum:MoveTo(location)
+            local endAt=os.clock()+6
+            while (root.Position-location).Magnitude>radius and os.clock()<endAt do
+                wait(0.05);ctx.check()
+                assert(hum.Health>0 and car.Parent,"Character/car lost approaching prompt")
+            end
+        end
+        assert((root.Position-location).Magnitude<=radius and prompt.Enabled,"Drive prompt disabled or out of actual range")
+        ctx.check()
+        if self.s.FirePrompt then self.s.FirePrompt(prompt)
+        else
+            prompt:InputHoldBegin();wait(math.max(0.1,prompt.HoldDuration+0.05))
+            prompt:InputHoldEnd();ctx.check()
+        end
+        return true -- core waits for actual driver-seat readback
+    end
+    assert((root.Position-seat.Position).Magnitude<=(self.c.seatRadius or 18),"Driver seat is out of range")
+    assert(seat.Disabled~=true,"Disabled seat has no streamed DrivePrompt")
+    ctx.check();seat:Sit(hum);return true
 end
 function Driver:dock(point)
     assert(self.arrived and self.goal==point,"Route has not arrived")
@@ -645,6 +686,13 @@ function Driver:_step(dt)
     if self.goal and not self.arrived then
         assert(hum.SeatPart==self.seat,"Seat lost mid-route")
         local p=self.chassis.Position
+        if self.launchY then
+            local delta=self.launchY-p.Y;local step=(self.c.launchSpeed or 12)*dt
+            local y=p.Y+math.sign(delta)*math.min(math.abs(delta),step)
+            self:_write(CFrame.new(p.X,y,p.Z)*self.chassis.CFrame.Rotation)
+            if math.abs(y-self.launchY)<0.01 then self.launchY=nil;self.mode="DESCEND" end
+            return
+        end
         local target=self.goal.dockCFrame.Position
         local step=self.c.speed*dt
         local below=self:_ceiling(p,self.topOffset)
@@ -698,6 +746,7 @@ function Driver:recoverRemovedVehicle()
     restoreList(self.carChanges);restoreList(self.characterChanges)
     self.carChanges,self.characterChanges,self.instances={},{},{}
     self.car,self.chassis,self.seat,self.goal,self.character=nil,nil,nil,nil,nil
+    self.launchY=nil
     self.alignPos,self.alignOri,self.holdCFrame=nil,nil,nil
     self.error=nil;self.arrived=false;self.mode="OFF";self.respawning=false;self.respawnAvatar=nil;self.errorKind=nil
 end
@@ -801,7 +850,8 @@ function RemoteBindings.new(deps,config)
         return result
     end
     local function definition(kind,name)
-        local folder=deps.Items and deps.Items:FindFirstChild(kind)
+        local items=deps.Items or deps.ReplicatedStorage and deps.ReplicatedStorage:FindFirstChild("Items")
+        local folder=items and items:FindFirstChild(kind)
         return folder and folder:FindFirstChild(name)
     end
     function self.isFishBait(name,item)
@@ -869,7 +919,9 @@ function RemoteBindings.new(deps,config)
     function self.vehicle(guid)
         local item,kind,name=entryByGuid(data,guid)
         if not item or (kind~="car" and kind~="bike") then return nil,nil end
-        local info={guid=item.guid,name=name,owned=true,health=item.health,destroyed=item.destroyed}
+        local destroyed=item.destroyed
+        if destroyed==nil and finite(item.health) and item.health>0 then destroyed=false end
+        local info={guid=item.guid,name=name,owned=true,health=item.health,destroyed=destroyed}
         if (item.destroyed==true or finite(item.health) and item.health<=0) and type(deps.repairQuote)=="function" then
             local ok,price=pcall(deps.repairQuote,name,item.health,item)
             if ok and finite(price) and price>=0 then info.repairPrice=price end
@@ -922,8 +974,8 @@ function RemoteBindings.new(deps,config)
         assert(not s.car and item.is_equipped~=true,"Vehicle already spawned/equipped; toggle would despawn it")
         assert(item.destroyed~=true,"Recover destroyed vehicle before spawning")
         assert(self.vehicleCooldown()<=0,"Vehicle spawn is on server cooldown")
-        -- Server spawn placement is not established by toggle_equip_item alone.
-        assert(s.vehicleSpawnUndergroundVerified==true,"Underground server spawn placement not verified")
+        -- User-approved normal server spawn; seat first, then the driver performs a vertical launch/descent.
+        assert(config.spawnPolicy=="normalThenDescend" or s.vehicleSpawnUndergroundVerified==true,"Vehicle spawn policy is not configured")
         return request(ctx,"toggle_equip_item",item.guid)
     end
     function self.actions.purchase(payload,ctx)
@@ -1023,7 +1075,8 @@ function FishingBindings.new(deps,config,readers)
         local inv,rod,tool=selection()
         local wrapper=tool and deps.FishingRod.class.find(tool)
         local token,start,thrown,caught=state(wrapper,"token"),state(wrapper,"start_time"),state(wrapper,"has_thrown"),state(wrapper,"caught_fish")
-        local out={rodEquipped=tool~=nil and tool.Parent==deps.Player.Character,loadedBait=rod and rod.item.ammo_amount or 0,
+        local out={rodStateReady=wrapper~=nil and state(wrapper,"owner")==deps.Player and finite(state(wrapper,"max_distance")),
+            rodEquipped=tool~=nil and tool.Parent==deps.Player.Character,loadedBait=rod and rod.item.ammo_amount or 0,
             rodMaxDistance=state(wrapper,"max_distance"),fishing={phase="idle",lastCatchCastId=self.lastCatch},castWaterValid=false}
         if not finite(out.loadedBait) then out.loadedBait=0 end
         if rod then
@@ -1064,11 +1117,33 @@ function FishingBindings.new(deps,config,readers)
     self.actions={}
     function self.actions.equipRod(payload,ctx)
         local _,rod,tool=selection()
-        assert(rod and rod.name==payload.item and tool,"Owned rod tool not available in character/backpack")
+        assert(rod and rod.name==payload.item,"No owned usable hand rod")
+        local guid=rod.guid
+        if not tool then
+            if rod.item.is_equipped~=true then
+                ctx.check();local accepted,reason=deps.Net.get("toggle_equip_item",guid);ctx.check()
+                assert(accepted~=false,reason or "Rod hotbar equip rejected")
+            end
+            local deadline=clock()+4
+            repeat
+                ctx.check();local _,current,found=selection()
+                assert(current and current.guid==guid,"Selected rod changed during hotbar equip")
+                tool=found
+                if tool then break end
+                assert(type(deps.wait)=="function" and clock()<deadline,"Owned rod did not materialize in character/backpack")
+                deps.wait(0.05);ctx.check()
+            until false
+        end
         local character=deps.Player.Character;local hum=character and character:FindFirstChildOfClass("Humanoid")
         assert(hum and hum.Health>0,"Living character required")
-        if tool.Parent==character then return true end
-        ctx.check();hum:EquipTool(tool);ctx.check();return true
+        if tool.Parent~=character then ctx.check();hum:EquipTool(tool);ctx.check()end
+        local deadline=clock()+3
+        repeat
+            ctx.check();local wrapper=deps.FishingRod.class.find(tool)
+            if tool.Parent==character and state(wrapper,"owner")==deps.Player and finite(state(wrapper,"max_distance")) then return true end
+            assert(type(deps.wait)=="function" and clock()<deadline,"Equipped rod state did not become ready")
+            deps.wait(0.05);ctx.check()
+        until false
     end
     function self.actions.loadBait(payload,ctx)
         local inv,rod=selection();assert(rod,"No owned usable hand rod")
@@ -1094,6 +1169,11 @@ function FishingBindings.new(deps,config,readers)
         assert(payload.waterPosition==config.points.fishing.waterPosition and s.castWaterValid,"Unverified water target")
         local char=deps.Player.Character;local root=char and char:FindFirstChild("HumanoidRootPart")
         assert(root and finite(s.rodMaxDistance) and (root.Position-payload.waterPosition).Magnitude<=s.rodMaxDistance,"Actual rod 3D range exceeded")
+        if config.fishingCloseRadius then
+            local delta=root.Position-payload.waterPosition
+            assert(Vector3.new(delta.X,0,delta.Z).Magnitude<=config.fishingCloseRadius,"Outside close horizontal fishing area")
+        end
+        if deps.isUnderground then assert(deps.isUnderground(),"Player is not actually below recognized ground") end
         local hum=char:FindFirstChildOfClass("Humanoid")
         assert(hum and hum.Health>0 and hum.SeatPart==nil,"Cast requires living unseated player")
         assert(deps.inRange(config.points.fishing,{playerPosition=root.Position,seated=hum.SeatPart~=nil}),"Outside close fishing area")
@@ -1221,11 +1301,254 @@ return Reporter
 
 end)()
 
+local LiveSetup = (function()
+-- Live discovery for the saved BlockSpin client schema. Never fabricates a successful transaction.
+local LiveSetup={}
+local function finite(n)return type(n)=="number" and n==n and math.abs(n)<1e10 end
+local function get(wrapper,key)
+    local cell=wrapper and wrapper.states and wrapper.states[key]
+    return cell and cell.get()
+end
+local groundNames={ground=true,grass=true,road=true,roads=true,sidewalk=true,pavement=true,baseplate=true,sand=true,dirt=true,land=true,beach=true,terrain=true}
+function LiveSetup.new(deps,config,readers)
+    local self={points={},groundParts={},groundSet={},connections={},lastCatalog={},seller=nil}
+    local ws,rs,player,data=deps.Workspace,deps.ReplicatedStorage,deps.Player,deps.Data
+    local function recognized(part)
+        if not part:IsA("BasePart") then return false end
+        local map=ws:FindFirstChild("Map")
+        if not map or not part:IsDescendantOf(map) then return false end
+        local name=string.lower(part.Name)
+        if not groundNames[name] then return false end
+        local parent=part.Parent
+        while parent and parent~=map do
+            local n=string.lower(parent.Name)
+            if string.find(n,"roof",1,true) or n=="interior" or n=="exterior" then return false end
+            parent=parent.Parent
+        end
+        return true
+    end
+    local function addGround(part)
+        if not self.groundSet[part] and recognized(part) then self.groundSet[part]=true;self.groundParts[#self.groundParts+1]=part end
+    end
+    function self.scanGround()
+        local map=ws:FindFirstChild("Map")
+        if map then for _,part in ipairs(map:GetDescendants()) do addGround(part) end end
+        if not self.groundConnection then
+            self.groundConnection=ws.DescendantAdded:Connect(addGround);self.connections[#self.connections+1]=self.groundConnection
+        end
+    end
+    function self.groundY(position)
+        local include={}
+        local terrain=ws:FindFirstChildOfClass("Terrain")
+        if terrain then include[#include+1]=terrain end
+        for _,part in ipairs(self.groundParts) do if part.Parent~=nil then include[#include+1]=part end end
+        if #include==0 then return nil end
+        local params=RaycastParams.new();params.FilterType=Enum.RaycastFilterType.Include
+        params.FilterDescendantsInstances=include;params.IgnoreWater=true;params.RespectCanCollide=true
+        local top=config.groundProbeTop or config.fishingWaterTarget.Y+256
+        local hit=ws:Raycast(Vector3.new(position.X,top,position.Z),Vector3.new(0,-(config.groundProbeLength or 2048),0),params)
+        if hit and hit.Normal.Y>=0.5 then return hit.Position.Y end
+        return nil
+    end
+    local function point(instance,radius,name)
+        local p=self.points[instance]
+        if not p then p={autoDock=true,unseated=true,requireUnderground=true};self.points[instance]=p end
+        p.position=instance:GetPivot().Position;p.radius=radius;p.name=name or instance.Name
+        return p
+    end
+    local function decode(attribute)
+        if type(attribute)~="string" then return nil end
+        local ok,value=pcall(deps.HttpService.JSONDecode,deps.HttpService,attribute)
+        if ok and type(value)=="table" then return value end
+    end
+    function self.itemUnlocked(spec)
+        local skill=spec:GetAttribute("skill_lock_info")
+        if skill then
+            local lock=decode(skill)
+            if not lock or not lock.skill_type or not lock.skill_name then return false end
+            local ok,unlocked=pcall(deps.Skills.has_skill,data,lock.skill_type,lock.skill_name)
+            if not ok or unlocked~=true then return false end
+        end
+        local quest=spec:GetAttribute("quest_lock_info")
+        if quest then
+            local lock=decode(quest)
+            if not lock or not lock.quest_name then return false end
+            local ok,unlocked=pcall(deps.Quests.has_completed_quest,data,lock.quest_name)
+            if not ok or unlocked~=true then return false end
+        end
+        return true
+    end
+    function self.stock(spec)
+        local flag=deps.Flags.FLAG_STOCK_FUNCTIONALITY
+        if type(flag)~="boolean" then return nil end
+        local encoded=spec:GetAttribute("stock")
+        if flag==false or encoded==nil then return math.max(config.baitTarget or 15,1) end -- explicit no-stock-limit branch in saved UI
+        local stock=decode(encoded)
+        if not stock or not finite(stock.max_purchase) or stock.max_purchase<0 or not finite(stock.stock_timer) then return nil end
+        if type(data.stock_times)~="table" then return nil end
+        local used=data.stock_times[spec.Name];local consumed=0
+        if used then
+            if not finite(used.earliest_stamp) or not finite(used.amount) then return nil end
+            if ws:GetServerTimeNow()-used.earliest_stamp<=stock.stock_timer then consumed=used.amount end
+        end
+        return math.max(0,math.floor(stock.max_purchase-consumed))
+    end
+    function self.catalog(position)
+        local catalog={};local folder=rs:FindFirstChild("ConsumableItemsInfo")
+        if not folder then return catalog end
+        local needs={[config.rodItem]=true,[config.baitItem]=true}
+        if config.farmingEnabled then for _,name in pairs(config.farmItems or {}) do needs[name]=true end end
+        local objects=deps.Shops.class.objects
+        for instance,wrapper in pairs(objects) do
+            if instance.Parent and instance:IsDescendantOf(ws) then
+                local shopType,level,mode=get(wrapper,"shop_type"),get(wrapper,"unlock_level"),get(wrapper,"interact_type")
+                local specs=(type(shopType)=="number" or type(shopType)=="string") and folder:FindFirstChild("Shop"..tostring(shopType))
+                local shopUnlocked=false
+                if finite(level) and level==0 then shopUnlocked=true
+                elseif finite(level) and level>0 and data.xp and finite(data.xp.total_level) then
+                    local ok,current=pcall(deps.XP.xp_to_level,data.xp.total_level)
+                    shopUnlocked=ok and finite(current) and current>=level
+                end
+                if specs and (mode==0 or mode==1) then
+                    local p=point(instance,mode==1 and 4.8 or (config.shopRadius or 4.8),"Supply shop")
+                    for name in pairs(needs) do
+                        local spec=specs:FindFirstChild(name)
+                        if spec then
+                            local price,stock=spec:GetAttribute("cost"),self.stock(spec)
+                            if finite(price) and price>0 and finite(stock) then
+                                local unlocked=shopUnlocked and self.itemUnlocked(spec)
+                                local old=catalog[name]
+                                local distance=position and (position-p.position).Magnitude or 0
+                                if not old or unlocked and not old.unlocked or unlocked==old.unlocked and distance<old.distance then
+                                    catalog[name]={shop=instance,point=p,unitPrice=price,stock=stock,unlocked=unlocked,maxPerRequest=1,distance=distance}
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        self.lastCatalog=catalog
+        return catalog
+    end
+    function self.selectVehicle()
+        local inv=readers.inventory();local candidates={};local chosen
+        local char=player.Character;local hum=char and char:FindFirstChildOfClass("Humanoid")
+        for guid,entry in pairs(inv.byGuid) do
+            if entry.kind=="car" and entry.item.location=="hand" then
+                local info,model=readers.vehicle(guid)
+                local seat=model and model:FindFirstChild("DriverSeat",true)
+                local priority=entry.item.destroyed==true and 3 or model and 1 or 2
+                if hum and seat and hum.SeatPart==seat then priority=0 end
+                candidates[#candidates+1]={guid=guid,priority=priority}
+                if config.vehicleId==guid then chosen=guid end
+            end
+        end
+        if chosen then return chosen end
+        table.sort(candidates,function(a,b)return a.priority==b.priority and a.guid<b.guid or a.priority<b.priority end)
+        return candidates[1] and candidates[1].guid
+    end
+    function self.findSeller()
+        local beacon=ws:FindFirstChild("SellFishBeacon")
+        local touch=beacon and beacon:FindFirstChild("TouchPart",true)
+        if not touch then
+            for _,candidate in ipairs(deps.CollectionService:GetTagged("SellFishBeacon")) do
+                touch=candidate:FindFirstChild("TouchPart",true)
+                if touch then break end
+            end
+        end
+        if touch then self.seller=point(touch,4.8,"Fish seller");config.points.sell=self.seller end
+        return self.seller
+    end
+    function self.atm(position)
+        local best,distance
+        for _,instance in ipairs(deps.CollectionService:GetTagged("ATM")) do
+            if instance.Parent and instance:IsDescendantOf(ws) then
+                local size=instance:IsA("BasePart") and instance.Size or instance:GetExtentsSize()
+                local p=point(instance,math.min(4.8,size.Magnitude*1.1),"ATM")
+                local d=(p.position-position).Magnitude
+                if not best or d<distance then best,distance=p,d end
+            end
+        end
+        return best
+    end
+    function self.fishingPoint()
+        local water=config.fishingWaterTarget
+        local character=player.Character;local root=character and character:FindFirstChild("HumanoidRootPart")
+        if not root then return nil end
+        local head=character:FindFirstChild("Head")
+        local top=head and math.max(1,head.Position.Y+head.Size.Y/2-root.Position.Y) or 2.5
+        local offsets={{0,0},{2,0},{0,2},{-2,0},{0,-2},{4,0},{0,4},{-4,0},{0,-4},{4,4},{-4,4},{4,-4},{-4,-4},{6,0},{0,6},{-6,0},{0,-6}}
+        local best,bestRoot,score
+        for _,offset in ipairs(offsets) do
+            local probe=Vector3.new(water.X+offset[1],water.Y,water.Z+offset[2])
+            local ground=self.groundY(probe)
+            if ground then
+                local rootY=math.min(water.Y,ground-(config.driving.clearance or 1)-top)
+                local candidate=Vector3.new(probe.X,rootY,probe.Z)
+                local horizontal=Vector3.new(probe.X-water.X,0,probe.Z-water.Z).Magnitude
+                local distance=(candidate-water).Magnitude
+                local value=horizontal*10+distance
+                if horizontal<=config.fishingCloseRadius and distance<=(config.fishingApproachMaxDistance or 50) and (not score or value<score) then
+                    best,bestRoot,score=probe,candidate,value
+                end
+            end
+        end
+        if not best then return nil end
+        local p=config.points.fishing or {}
+        p.position=bestRoot;p.waterPosition=water;p.radius=config.fishingDockRadius or 4.5;p.samplePosition=best
+        p.unseated=true;p.autoDock=true;p.requireUnderground=true;p.name="Close fishing area";config.points.fishing=p
+        return p
+    end
+    function self.isUnderground()
+        local character=player.Character;local root=character and character:FindFirstChild("HumanoidRootPart")
+        local head=character and character:FindFirstChild("Head")
+        if not root then return false end
+        local surface=self.groundY(root.Position)
+        local top=head and head.Position.Y+head.Size.Y/2 or root.Position.Y+2.5
+        return surface~=nil and top<=surface-(config.driving.clearance or 1)+0.05
+    end
+    function self.snapshot()
+        local character=player.Character;local hum=character and character:FindFirstChildOfClass("Humanoid")
+        local root=character and character:FindFirstChild("HumanoidRootPart")
+        local pos=root and root.Position
+        return {character=character,alive=hum~=nil and hum.Health>0 and root~=nil,playerPosition=pos,
+            seated=hum~=nil and hum.SeatPart~=nil,playerUnderground=self.isUnderground(),catalog=self.catalog(pos),atmPoint=pos and self.atm(pos),pots={}}
+    end
+    function self.repairQuote(name,health,item)
+        local items=rs:FindFirstChild("Items");local cars=items and items:FindFirstChild("car");local model=cars and cars:FindFirstChild(name)
+        assert(model and finite(model:GetAttribute("RarityPrice")) and type(model:GetAttribute("RarityName"))=="string","Missing live repair definition")
+        local price=deps.Recovery.get_repair_price_for_vehicle(name,health,item)
+        assert(finite(price) and price>=0,"Invalid live repair quote")
+        return price
+    end
+    function self.prepare(ctx)
+        if not self.scanned then self.scanGround();self.scanned=true end
+        ctx.check()
+        config.vehicleId=self.selectVehicle();assert(config.vehicleId,"No owned hand car found")
+        local char=player.Character;local root=char and char:FindFirstChild("HumanoidRootPart")
+        assert(root and self.groundY(root.Position),"No recognized live ground under player; move onto a road/grass/terrain area")
+        self.findSeller();local catalog=self.catalog(root.Position)
+        local quote=catalog[config.baitItem] or catalog[config.rodItem]
+        if quote then config.points.hardware=quote.point end
+        assert(config.points.sell,"Fish sell beacon is not streamed")
+        assert(config.points.hardware,"Supply shop/catalog is not streamed or has unsupported live metadata")
+        assert(self.fishingPoint(),"No underground dock fits the requested close fishing radius on recognized ground")
+        config.driving.groundY=self.groundY
+        ctx.check();return true
+    end
+    function self.cleanup()for _,c in ipairs(self.connections)do c:Disconnect()end end
+    return self
+end
+return LiveSetup
+
+end)()
+
 local Adapter = (function()
 -- Boot installs the supplied transaction RemoteBindings and Data readers.
--- Complete the remaining live fishing/catalog/home/geometry bindings before setting wired=true.
+-- Bootstrap fills live catalog/ground/vehicle/point bindings and sets wired=true after successful discovery.
 local Adapter={}
-Adapter.wired=false
+Adapter.wired=false -- initialization state only; Boot sets this automatically after live discovery.
 Adapter.bindings={}
 -- Required callbacks:
 -- snapshot() -> schema below; must NOT yield.
@@ -1237,10 +1560,10 @@ Adapter.bindings={}
 -- One core effect = one transaction. Do not implement internal retry/spam loops.
 
 function Adapter.preflight(config)
-    if not Adapter.wired then return false,"Adapter.wired is false: paste verified action AND readback bindings first" end
+    if not Adapter.wired then return false,"Live discovery has not completed; inspect status().initialization for its current stage/reason" end
     local driving=config.driving
     if not driving or type(driving.groundY)~="function" and type(driving.raycastTopY)~="number" then
-        return false,"Configure verified groundY (recommended) or explicit raycastTopY before starting"
+        return false,"Live ground discovery has not completed"
     end
     local required={"snapshot","refreshCapacity","exitSeat","spawnCar","purchase","sellFish","equipRod","loadBait","cast","reel","enterCar"}
     if config.cleanupInventory then required[#required+1]="dropItem" end
@@ -1261,7 +1584,7 @@ function Adapter.preflight(config)
         if p.unseated and not p.autoDock and typeof(p.playerCFrame)~="CFrame" then return false,"Missing unseated player dock: "..name end
     end
     if typeof(config.points.fishing.waterPosition)~="Vector3" then return false,"Missing raycast-verified waterPosition" end
-    if config.vehicleId==nil then return false,"Set your owned vehicleId (not a guessed vehicle model)" end
+    if config.vehicleId==nil then return false,"No owned hand car was discovered" end
     return true
 end
 function Adapter.snapshot()
@@ -1338,18 +1661,20 @@ return Adapter
 end)()
 
 local Config = (function()
--- Captured water target is filled; ground, live shops and owned vehicle still need validation.
+-- Auto-start configuration. LiveSetup discovers the owned vehicle, shops, ground and docks.
 -- DockCFrame is where the CHASSIS must park, not the vehicle model pivot or shop building center.
 -- PlayerCFrame is where the unseated character root may be held WHILE STILL UNDERGROUND.
 local Config={
-    vehicleId=nil,
+    autoStart=true,setupTimeout=120,spawnPolicy="normalThenDescend",
+    vehicleId=nil, -- selected from actual owned inventory/live vehicle
+    shopRadius=4.8,groundProbeLength=2048,
     rodItem="FishingRodUltimate",baitItem="Squidtec",
     baitLow=1,baitTarget=15,sellAt=15,
     reserveCash=500,maxSpendPerTrip=3000,maxPurchaseBatch=1,
     actionTimeout=12,spawnTimeout=20,seatTimeout=10,travelTimeout=120,dockTimeout=12,
     biteTimeout=90,reelTimeout=30,
     fishingWaterTarget=Vector3.new(1591.0404052734375,245.671875,1003.110107421875),
-    fishingCloseRadius=8,minigameClickInterval=0.12,minigamePollInterval=0.02,
+    fishingCloseRadius=8,fishingDockRadius=4.5,fishingApproachMaxDistance=50,minigameClickInterval=0.12,minigamePollInterval=0.02,
     cleanupInventory=true,maxDropsPerRun=20,
     discardTypes={gun=true,melee=true,throwable=true},
     resetOnVehicleUnavailable=true,maxVehicleResetsPerRun=2,
@@ -1360,23 +1685,13 @@ local Config={
     autoRentHouse=true,maxRentCost=1500,
     farmingEnabled=false,
     farmItems={pot="RegularPot",soil="RegularSoil",seed="SunflowerSeeds",water="WateringCan"},
-    points={
-        -- sell={name="Steakhouse fish sell beacon",position=touchPart.Position,radius=4.5,
-        --   unseated=true,dockCFrame=MEASURED_UNDERGROUND_CHASSIS_CFRAME,
-        --   playerCFrame=MEASURED_UNDERGROUND_CHARACTER_ROOT_CFRAME},
-        -- hardware={name="Jack's Hardware",position=VERIFIED_SHOP_INTERACTION_POSITION,radius=VERIFIED_RADIUS,
-        --   unseated=true,dockCFrame=...,playerCFrame=...},
-        -- fishing={name="Chosen fishing plot",position=VERIFIED_PLAYER_FISH_POSITION,radius=3,
-        --   unseated=true,dockCFrame=...,playerCFrame=...,waterPosition=RAYCAST_VERIFIED_WATER_POINT},
-    },
+    points={}, -- populated automatically from live instances/terrain by LiveSetup
     driving={
         speed=45, -- STUDS/SECOND. The example's mph*1.4667 was not a verified Roblox unit conversion.
-        depth=8,clearance=1,seatRadius=18,maxCorrection=25,stallTimeout=5,
-        -- Recommended: groundY=function(position,car) return verifiedGroundHeightAtXZ end.
-        -- Returning nil stops, rather than flying across an unknown streamed area.
-        -- Alternative: explicitly set raycastTopY and raycastLength after reviewing the map.
-        -- A high raycast can hit a ROOF instead of the ground. Supply groundY to disambiguate.
-        groundY=nil,raycastTopY=nil,raycastLength=2000,
+        depth=8,clearance=1,seatRadius=40,maxCorrection=25,stallTimeout=5,
+        launchClearance=6,launchSpeed=12,maxLaunchLifts=3,
+        -- LiveSetup installs groundY automatically; unknown ground stops the route.
+
     }
 }
 return Config
@@ -1384,112 +1699,155 @@ return Config
 end)()
 
 local WebhookConfig = (function()
--- Private credential: do not share this file or a bundle containing it.
--- No request is sent until the core is successfully started and an event/report is due.
-return {
-    enabled=true,
-    url="https://discord.com/api/webhooks/1578505967299993691/6dTwqvMCloUJ9OLFLgIyCAtId3Jh1qwlbLTQ_bSClnFKGelbg1uPkmlR7NX1Vmfb8OFc",
-    cashReportInterval=600,
-    maxQueue=32,maxAttempts=3,
-}
+-- Safe to host publicly. The credential is supplied by your PRIVATE local launcher.
+return {enabled=true,url=shared.BlockSpinWebhookURL,cashReportInterval=600,maxQueue=32,maxAttempts=3}
 
 end)()
 
--- Roblox sibling ModuleScripts layout; see README for one-file bundled alternative.
-local services={Player=game:GetService("Players").LocalPlayer,RunService=game:GetService("RunService"),Workspace=workspace}
--- Confirmed client module path in the saved RBXL. No remotes are called by requiring our own modules.
-local Net=require(game.ReplicatedStorage.Modules.Core.Net)
-
+-- Standalone live client bootstrap. No UI, prints or warnings.
+local environment=getfenv()
+local services={Player=game:GetService("Players").LocalPlayer,RunService=game:GetService("RunService"),Workspace=workspace,
+    Wait=task.wait,FirePrompt=environment.fireproximityprompt}
+local rs=game:GetService("ReplicatedStorage")
+local Net=require(rs.Modules.Core.Net)
+local Data=require(rs.Modules.Core.Data)
 local previous=shared.BlockSpinAutoFarm
 if previous and previous.cleanup then
     local ok,why=previous.cleanup(false)
-    assert(ok,"Previous underground controller still holds a vehicle; recover/cleanup first: "..tostring(why))
+    assert(ok,"Previous controller still holds a car; recover it and explicitly clean up first: "..tostring(why))
 end
+local bootstrap={state="WAITING_FOR_GAME",error=nil,cancelled=false,generation=1,ready=false}
+local world,fishing
 local driver=Driver.new(services,Config.driving,CrashGuard,Net)
-Adapter.bindings.enterCar=Adapter.bindings.enterCar or function(payload,ctx) driver:enterCar(payload.car,ctx);return true end
-local readers=RemoteBindings.new({Player=services.Player,Workspace=workspace,Items=game.ReplicatedStorage:FindFirstChild("Items"),Data=require(game.ReplicatedStorage.Modules.Core.Data),Net=Net,
-    snapshot=function() return Adapter.snapshot() end,
-    inRange=function(point,s) return point and s.playerPosition and (s.playerPosition-point.position).Magnitude<=point.radius and (not point.unseated or s.seated==false) end,
-    -- Bind a NON-UI live Recovery quote reader here before repair is enabled by the live adapter.
-    repairQuote=function(name,health,item)
-        assert(type(Adapter.bindings.repairQuote)=="function","Live repair quote reader is not bound")
-        return Adapter.bindings.repairQuote(name,health,item)
-    end,
-},Config)
-readers.install(Adapter)
-Adapter.getVehicleId=function() return Config.vehicleId end
 local function inRange(point,s)
-    return point and s.playerPosition and (s.playerPosition-point.position).Magnitude<=point.radius and (not point.unseated or s.seated==false)
+    return point and s.playerPosition and (s.playerPosition-point.position).Magnitude<=point.radius
+        and (not point.unseated or s.seated==false) and (not point.requireUnderground or s.playerUnderground==true)
 end
-Config.points.fishing=Config.points.fishing or {name="Captured close fishing area",position=Config.fishingWaterTarget,
-    waterPosition=Config.fishingWaterTarget,radius=Config.fishingCloseRadius,unseated=true,autoDock=true}
-local fishing=FishingBindings.new({Player=services.Player,Net=Net,
-    FishingRod=require(game.ReplicatedStorage.Modules.Game.ItemTypes.FishingRod),
-    Slider=require(game.ReplicatedStorage.Modules.Game.Minigames.SliderMinigame),
-    inRange=inRange,wait=task.wait,
-    validateWater=function(position)
-        local params=RaycastParams.new();params.FilterType=Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances={services.Player.Character};params.IgnoreWater=false
-        local hit=workspace:Raycast(position+Vector3.new(0,2,0),Vector3.new(0,-4,0),params)
-        return hit~=nil and hit.Material==Enum.Material.Water and (hit.Position-position).Magnitude<=1
-    end,
-    clickMinigame=function(ctx)
-        -- Ordinary mouse input only. Existing client handles genuine minigame win/reel_ended.
-        local camera=workspace.CurrentCamera;assert(camera,"No input camera")
-        local x,y=math.floor(camera.ViewportSize.X/2),math.floor(camera.ViewportSize.Y/2)
-        local input=game:GetService("VirtualInputManager")
-        ctx.check();input:SendMouseButtonEvent(x,y,0,true,game,0)
-        input:SendMouseButtonEvent(x,y,0,false,game,0);ctx.check()
-    end,
-},Config,readers)
-fishing.install(Adapter)
-Adapter.onRespawn=fishing.resetSession
-Adapter.bindings.snapshot=Adapter.bindings.snapshot or function()
-    local character=services.Player.Character
-    local hum=character and character:FindFirstChildOfClass("Humanoid")
-    local root=character and character:FindFirstChild("HumanoidRootPart")
-    return {character=character,alive=hum~=nil and hum.Health>0 and root~=nil,playerPosition=root and root.Position,
-        seated=hum~=nil and hum.SeatPart~=nil,catalog={},pots={}}
-end
-local environment=getfenv()
+local readers=RemoteBindings.new({Player=services.Player,Workspace=workspace,ReplicatedStorage=rs,Items=rs:FindFirstChild("Items"),Data=Data,Net=Net,
+    snapshot=function()return Adapter.snapshot()end,inRange=inRange,
+    repairQuote=function(name,health,item)
+        assert(world,"Live setup is not initialized")
+        return world.repairQuote(name,health,item)
+    end},Config)
+readers.install(Adapter)
+Adapter.getVehicleId=function()return Config.vehicleId end
+Adapter.bindings.enterCar=function(payload,ctx)return driver:enterCar(payload.car,ctx)end
 local http=environment.request or environment.http_request
-local synTable=environment.syn
-if not http and type(synTable)=="table" then http=synTable.request end
+if not http and type(environment.syn)=="table" then http=environment.syn.request end
 local httpService=game:GetService("HttpService")
 local reporter=Reporter.new(WebhookConfig,{http=http,spawn=task.spawn,
-    encode=function(value)return httpService:JSONEncode(value)end,
-    decode=function(value)return httpService:JSONDecode(value)end})
+    encode=function(value)return httpService:JSONEncode(value)end,decode=function(value)return httpService:JSONDecode(value)end})
 Adapter.observeSnapshot=reporter.observe
 Adapter.onCatch=reporter.catch
+Adapter.onRespawn=function()if fishing then fishing.resetSession()end end
 local core=Core.new(Adapter,driver,Config)
+local streamBusy=false;local nextStream=0
 local tickConnection=services.RunService.Heartbeat:Connect(function()
-    -- Throttle core snapshots to 10Hz; physical driver owns its own single Heartbeat connection.
     local now=os.clock()
-    if core.running then reporter.tick() end
-    if not core.nextTick or now>=core.nextTick then core.nextTick=now+0.1;core:tick() end
-    if not core.running and reporter.active then reporter.stop() end
-end)
-local keys=game:GetService("UserInputService").InputBegan:Connect(function(input,processed)
-    if not processed and input.KeyCode==Enum.KeyCode.F8 then core:stop();reporter.stop() end
+    if core.running then
+        reporter.tick()
+        if now>=nextStream and not streamBusy and driver.goal then
+            streamBusy=true;nextStream=now+2
+            local target=driver.goal.dockCFrame and driver.goal.dockCFrame.Position or driver.goal.position
+            task.spawn(function()pcall(function()services.Player:RequestStreamAroundAsync(target,2)end);streamBusy=false end)
+        end
+    end
+    if not core.nextTick or now>=core.nextTick then core.nextTick=now+0.1;core:tick()end
+    if not core.running and reporter.active then reporter.stop()end
 end)
 local api={readers=readers}
 function api.start()
-    local ready,inventory=pcall(readers.inventory)
-    if not ready then return false,tostring(inventory) end
-    local ok,why=core:start()
-    if ok then reporter.start(inventory) end
-    return ok,why
+    if not bootstrap.ready then return false,bootstrap.error or "Live setup is still running" end
+    local ok,inventory=pcall(readers.inventory)
+    if not ok then return false,tostring(inventory)end
+    local started,why=core:start()
+    if started then reporter.start(inventory);bootstrap.state="RUNNING"end
+    return started,why
 end
-function api.stop() core:stop();reporter.stop() end
-function api.reset() core:reset();fishing.resetSession();reporter.stop() end
-function api.status() return {core=core:status(),driving=driver:status(),webhook=reporter.status()} end
+function api.stop()
+    bootstrap.cancelled=true;bootstrap.generation=bootstrap.generation+1;bootstrap.state="STOPPED"
+    core:stop();reporter.stop()
+end
+function api.reset()core:reset();if fishing then fishing.resetSession()end;reporter.stop()end
+function api.status()
+    return {initialization={state=bootstrap.state,error=bootstrap.error,ready=bootstrap.ready},core=core:status(),driving=driver:status(),webhook=reporter.status()}
+end
+local keys=game:GetService("UserInputService").InputBegan:Connect(function(input,processed)
+    if not processed and input.KeyCode==Enum.KeyCode.F8 then api.stop()end
+end)
 function api.cleanup(force)
+    bootstrap.cancelled=true;bootstrap.generation=bootstrap.generation+1
     local ok,why=core:destroy(force)
     if not ok then return false,why end
     tickConnection:Disconnect();keys:Disconnect();readers.cleanup();reporter.stop()
+    if world then world.cleanup()end
     if shared.BlockSpinAutoFarm==api then shared.BlockSpinAutoFarm=nil end
     return true,why
 end
 shared.BlockSpinAutoFarm=api
--- Deliberately NOT auto-started; finish bindings + positions then shared.BlockSpinAutoFarm.start().
+local generation=bootstrap.generation
+local ctx={check=function()assert(not bootstrap.cancelled and bootstrap.generation==generation,"Setup cancelled")end}
+task.spawn(function()
+    local ok,reason=pcall(function()
+        local deadline=os.clock()+(Config.setupTimeout or 120)
+        repeat
+            ctx.check()
+            local char=services.Player.Character;local hum=char and char:FindFirstChildOfClass("Humanoid")
+            if game:IsLoaded() and Data.connected.get() and hum and hum.Health>0 and char:FindFirstChild("HumanoidRootPart")then break end
+            assert(os.clock()<deadline,"Timed out waiting for game, replicated inventory and living character")
+            task.wait(0.2)
+        until false
+        ctx.check();bootstrap.state="DISCOVERING"
+        local modules=rs.Modules.Game
+        world=LiveSetup.new({Player=services.Player,Workspace=workspace,ReplicatedStorage=rs,Data=Data,
+            CollectionService=game:GetService("CollectionService"),HttpService=httpService,
+            Shops=require(modules.ConsumableShop),Skills=require(modules.Skills.SkillsList),
+            Quests=require(modules.Quests.QuestsData),XP=require(modules.Skills.XPFormula),
+            Flags=require(modules.GameInfo.FlagManager),Recovery=require(modules.Inventory.Recovery)},Config,readers)
+        Adapter.bindings.snapshot=world.snapshot
+        Adapter.bindings.repairQuote=world.repairQuote
+        fishing=FishingBindings.new({Player=services.Player,Net=Net,
+            FishingRod=require(modules.ItemTypes.FishingRod),Slider=require(modules.Minigames.SliderMinigame),
+            inRange=function(point,s)return point and s.playerPosition and (s.playerPosition-point.position).Magnitude<=point.radius and s.seated==false end,
+            isUnderground=world.isUnderground,wait=task.wait,
+            validateWater=function(position)
+                local params=RaycastParams.new();params.FilterType=Enum.RaycastFilterType.Exclude
+                local exclude={};if services.Player.Character then exclude[1]=services.Player.Character end
+                params.FilterDescendantsInstances=exclude;params.IgnoreWater=false
+                local hit=workspace:Raycast(position+Vector3.new(0,2,0),Vector3.new(0,-4,0),params)
+                return hit~=nil and hit.Material==Enum.Material.Water and (hit.Position-position).Magnitude<=1
+            end,
+            clickMinigame=function(effect)
+                if type(environment.mouse1click)=="function" then effect.check();environment.mouse1click();effect.check();return end
+                local camera=workspace.CurrentCamera;assert(camera,"No input camera")
+                local x,y=math.floor(camera.ViewportSize.X/2),math.floor(camera.ViewportSize.Y/2)
+                local input=game:GetService("VirtualInputManager")
+                effect.check();input:SendMouseButtonEvent(x,y,0,true,game,0)
+                input:SendMouseButtonEvent(x,y,0,false,game,0);effect.check()
+            end},Config,readers)
+        fishing.install(Adapter)
+        -- These saved anchors are only streaming requests. All transaction points are resolved live.
+        for _,target in ipairs({Vector3.new(-252.6136,255.0354,379.8036),Vector3.new(-136.4067,254.8511,153.5556),Config.fishingWaterTarget})do
+            ctx.check();pcall(function()services.Player:RequestStreamAroundAsync(target,3)end);ctx.check()
+        end
+        local lastIssue
+        repeat
+            ctx.check()
+            local prepared,problem=pcall(world.prepare,ctx)
+            if prepared then break end
+            lastIssue=tostring(problem);bootstrap.error=lastIssue
+            assert(os.clock()<deadline,lastIssue)
+            task.wait(1)
+        until false
+        Adapter.wired=true
+        local valid,why=Adapter.preflight(Config);assert(valid,why)
+        bootstrap.ready=true;bootstrap.state="READY";bootstrap.error=nil
+        ctx.check()
+        if Config.autoStart then local started,why=api.start();assert(started,why)end
+    end)
+    if not ok and not bootstrap.cancelled then
+        bootstrap.state="FAILED";bootstrap.error=tostring(reason)
+        core:_fault("Live setup failed: "..tostring(reason))
+    end
+end)
 return api
