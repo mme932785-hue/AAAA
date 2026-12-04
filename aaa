@@ -1317,15 +1317,28 @@ function LiveSetup.new(deps,config,readers)
         if not part:IsA("BasePart") then return false end
         local map=ws:FindFirstChild("Map")
         if not map or not part:IsDescendantOf(map) then return false end
-        local name=string.lower(part.Name)
-        if not groundNames[name] then return false end
+        local function groundName(name)
+            name=string.lower(name)
+            local base=string.gsub(name,"[%s_%-%d]","")
+            return groundNames[name] or groundNames[base]
+        end
+        local named=groundName(part.Name)
         local parent=part.Parent
         while parent and parent~=map do
             local n=string.lower(parent.Name)
-            if string.find(n,"roof",1,true) or n=="interior" or n=="exterior" then return false end
+            if string.find(n,"roof",1,true) or string.find(n,"interior",1,true) or n=="exterior" then return false end
+            if groundName(n) then named=true end
             parent=parent.Parent
         end
-        return true
+        if named then return true end
+        -- Some streamed ground meshes are named Part/MeshPart. Require both a
+        -- ground-specific material and broad, shallow geometry, never generic concrete.
+        local material=string.match(tostring(part.Material),"([^%.]+)$")
+        local natural=material=="Grass" or material=="LeafyGrass" or material=="Ground" or material=="Sand" or material=="Mud"
+        local size=part.Size
+        return natural and part.CanCollide==true and size.X>=16 and size.Z>=16
+            and size.Y<=math.min(size.X,size.Z)*0.5
+
     end
     local function addGround(part)
         if not self.groundSet[part] and recognized(part) then self.groundSet[part]=true;self.groundParts[#self.groundParts+1]=part end
@@ -1478,23 +1491,36 @@ function LiveSetup.new(deps,config,readers)
         if not root then return nil end
         local head=character:FindFirstChild("Head")
         local top=head and math.max(1,head.Position.Y+head.Size.Y/2-root.Position.Y) or 2.5
-        local offsets={{0,0},{2,0},{0,2},{-2,0},{0,-2},{4,0},{0,4},{-4,0},{0,-4},{4,4},{-4,4},{4,-4},{-4,-4},{6,0},{0,6},{-6,0},{0,-6}}
+        -- Scan the entire permitted disk, not only 17 coarse spokes. A narrow
+        -- shore strip between the old samples must not make setup impossible.
+        local offsets={{0,0}}
+        local radius=config.fishingCloseRadius
+        for x=-math.floor(radius),math.floor(radius) do
+            for z=-math.floor(radius),math.floor(radius) do
+                if (x~=0 or z~=0) and x*x+z*z<=radius*radius then offsets[#offsets+1]={x,z} end
+            end
+        end
+        local groundHits,tooDeep=0,0
         local best,bestRoot,score
         for _,offset in ipairs(offsets) do
             local probe=Vector3.new(water.X+offset[1],water.Y,water.Z+offset[2])
             local ground=self.groundY(probe)
             if ground then
+                groundHits=groundHits+1
                 local rootY=math.min(water.Y,ground-(config.driving.clearance or 1)-top)
                 local candidate=Vector3.new(probe.X,rootY,probe.Z)
                 local horizontal=Vector3.new(probe.X-water.X,0,probe.Z-water.Z).Magnitude
                 local distance=(candidate-water).Magnitude
+                if distance>(config.fishingApproachMaxDistance or 50) then tooDeep=tooDeep+1 end
                 local value=horizontal*10+distance
                 if horizontal<=config.fishingCloseRadius and distance<=(config.fishingApproachMaxDistance or 50) and (not score or value<score) then
                     best,bestRoot,score=probe,candidate,value
                 end
             end
         end
+        self.dockIssue="Fishing dock: "..tostring(groundHits).." recognized solid-ground hits across "..tostring(#offsets).." samples within "..tostring(radius).." studs; "..tostring(tooDeep).." exceed approach depth. Target may be unstreamed, unsupported ground, or deep water."
         if not best then return nil end
+        self.dockIssue=nil
         local p=config.points.fishing or {}
         p.position=bestRoot;p.waterPosition=water;p.radius=config.fishingDockRadius or 4.5;p.samplePosition=best
         p.unseated=true;p.autoDock=true;p.requireUnderground=true;p.name="Close fishing area";config.points.fishing=p
@@ -1523,7 +1549,7 @@ function LiveSetup.new(deps,config,readers)
         return price
     end
     function self.prepare(ctx)
-        if not self.scanned then self.scanGround();self.scanned=true end
+        self.scanGround() -- reconcile streamed descendants on every bounded setup attempt
         ctx.check()
         config.vehicleId=self.selectVehicle();assert(config.vehicleId,"No owned hand car found")
         local char=player.Character;local root=char and char:FindFirstChild("HumanoidRootPart")
@@ -1533,7 +1559,7 @@ function LiveSetup.new(deps,config,readers)
         if quote then config.points.hardware=quote.point end
         assert(config.points.sell,"Fish sell beacon is not streamed")
         assert(config.points.hardware,"Supply shop/catalog is not streamed or has unsupported live metadata")
-        assert(self.fishingPoint(),"No underground dock fits the requested close fishing radius on recognized ground")
+        assert(self.fishingPoint(),self.dockIssue or "Fishing dock discovery failed")
         config.driving.groundY=self.groundY
         ctx.check();return true
     end
@@ -1831,12 +1857,19 @@ task.spawn(function()
             ctx.check();pcall(function()services.Player:RequestStreamAroundAsync(target,3)end);ctx.check()
         end
         local lastIssue
+        local nextSetupStream=0
         repeat
             ctx.check()
             local prepared,problem=pcall(world.prepare,ctx)
             if prepared then break end
             lastIssue=tostring(problem);bootstrap.error=lastIssue
             assert(os.clock()<deadline,lastIssue)
+            -- Streaming can evict a distant target after the initial requests.
+            -- Retry the failing dock area rather than waiting on an unchanged snapshot.
+            if os.clock()>=nextSetupStream then
+                nextSetupStream=os.clock()+5
+                ctx.check();pcall(function()services.Player:RequestStreamAroundAsync(Config.fishingWaterTarget,2)end);ctx.check()
+            end
             task.wait(1)
         until false
         Adapter.wired=true
